@@ -1,22 +1,43 @@
 import { emailHaystack } from "@/lib/parsers/emailHaystack";
-import type { NormalizedEmail, SubscriptionDraft } from "@/lib/parsers/parser.interface";
-import { normalizeServiceName } from "@/lib/utils/strings";
+import type { NormalizedEmail } from "@/lib/parsers/parser.interface";
 import { z } from "zod";
 
-const LlmExtractSchema = z.object({
-  isPaidSubscriptionReceipt: z.boolean(),
+const MERCHANT_CATEGORIES = [
+  "streaming_video",
+  "music_audio",
+  "pay_tv",
+  "telecom_isp",
+  "cloud_storage",
+  "productivity_saas",
+  "developer_tools",
+  "ai_tools",
+  "news_media",
+  "fitness_health",
+  "gaming",
+  "finance_fintech",
+  "education",
+  "dating",
+  "vpn_security",
+  "ecommerce_membership",
+  "other",
+] as const;
+
+const SenderVerdictSchema = z.object({
+  isSubscriptionSender: z.boolean(),
   merchantName: z.string().max(200).nullable(),
+  category: z.enum(MERCHANT_CATEGORIES).nullable().optional(),
+  billingCadence: z.enum(["unknown", "weekly", "monthly", "quarterly", "yearly", "custom"]).optional(),
+  amount: z.number().nullable(),
+  currency: z.string().max(3).nullable(),
   nextBillingDate: z
     .string()
     .regex(/^\d{4}-\d{2}-\d{2}$/)
     .nullable(),
-  amount: z.number().nullable(),
-  currency: z.string().max(3).nullable(),
-  billingCadence: z
-    .enum(["unknown", "weekly", "monthly", "quarterly", "yearly", "custom"])
-      .optional(),
   manageUrl: z.string().url().nullable().optional(),
+  confidence: z.number().min(0).max(1),
 });
+
+export type SenderVerdict = z.infer<typeof SenderVerdictSchema>;
 
 export function isReceiptLlmConfigured(): boolean {
   const key = process.env.OPENAI_API_KEY?.trim();
@@ -33,24 +54,31 @@ function truncate(s: string, max: number): string {
 }
 
 /**
- * Calls OpenAI Chat Completions (JSON). Server-only; never log full bodies to clients.
- * Returns null when the model declines or response is invalid.
+ * Stage 4: one LLM call per sender domain, using 2-3 representative emails —
+ * replaces the old per-email call. Server-only; never log full bodies to clients.
+ * Returns null when the model declines or the response is invalid.
  */
-export async function extractReceiptWithLlm(message: NormalizedEmail): Promise<SubscriptionDraft | null> {
+export async function extractSenderVerdictWithLlm(
+  domain: string,
+  representatives: NormalizedEmail[],
+): Promise<SenderVerdict | null> {
   const apiKey = process.env.OPENAI_API_KEY?.trim();
-  if (!apiKey) return null;
+  if (!apiKey || representatives.length === 0) return null;
 
   const model = process.env.OPENAI_RECEIPT_MODEL?.trim() || "gpt-4o-mini";
   const baseUrl = (process.env.OPENAI_BASE_URL?.trim() || "https://api.openai.com/v1").replace(/\/$/, "");
 
   const payload = {
-    subject: message.subject,
-    snippet: truncate(message.snippet, 2000),
-    from: truncate(message.from, 500),
-    bodyPreview: truncate(emailHaystack(message), 8000),
+    domain,
+    emails: representatives.map((m) => ({
+      subject: m.subject,
+      snippet: truncate(m.snippet, 1200),
+      from: truncate(m.from, 300),
+      bodyPreview: truncate(emailHaystack(m), 4000),
+    })),
   };
 
-  const userContent = `Determine whether this email is a paid recurring subscription / renewal / billing receipt (exclude pure newsletters, digests, and marketing with no charge). If yes, extract fields. If not, set isPaidSubscriptionReceipt to false.\n\n${JSON.stringify(payload)}`;
+  const userContent = `Given ${representatives.length} representative email(s) from sender domain "${domain}", decide whether this sender is a paid recurring subscription / billing service (exclude pure newsletters, digests, one-off purchase receipts, and marketing with no recurring charge). If yes, extract merchant + billing fields from the best available email. Always set confidence 0-1 for how certain you are of the isSubscriptionSender verdict either way.\n\n${JSON.stringify(payload)}`;
 
   let res: Response;
   try {
@@ -63,13 +91,13 @@ export async function extractReceiptWithLlm(message: NormalizedEmail): Promise<S
       body: JSON.stringify({
         model,
         temperature: 0.1,
-        max_tokens: 400,
+        max_tokens: 500,
         response_format: { type: "json_object" },
         messages: [
           {
             role: "system",
             content:
-              'You extract structured data for a subscription tracker. Reply with one JSON object only, keys: isPaidSubscriptionReceipt (boolean), merchantName (string or null), nextBillingDate ("YYYY-MM-DD" or null), amount (number or null), currency (ISO 4217 3-letter or null), billingCadence (unknown|weekly|monthly|quarterly|yearly|custom, default unknown), manageUrl (https URL to manage/cancel or null). If the email is not about a paid subscription renewal or billing, set isPaidSubscriptionReceipt false and other fields null.',
+              'You classify email senders for a subscription tracker. Reply with one JSON object only, keys: isSubscriptionSender (boolean), merchantName (string or null), category (one of streaming_video|music_audio|pay_tv|telecom_isp|cloud_storage|productivity_saas|developer_tools|ai_tools|news_media|fitness_health|gaming|finance_fintech|education|dating|vpn_security|ecommerce_membership|other, or null), billingCadence (unknown|weekly|monthly|quarterly|yearly|custom, default unknown), amount (number or null), currency (ISO 4217 3-letter or null), nextBillingDate ("YYYY-MM-DD" or null), manageUrl (https URL to manage/cancel or null), confidence (0-1, how certain you are of isSubscriptionSender). If the sender is not a paid recurring subscription service, set isSubscriptionSender false, other fields null, and still give a confidence for that negative call.',
           },
           { role: "user", content: userContent },
         ],
@@ -94,38 +122,10 @@ export async function extractReceiptWithLlm(message: NormalizedEmail): Promise<S
     return null;
   }
 
-  let parsed: z.infer<typeof LlmExtractSchema>;
   try {
-    parsed = LlmExtractSchema.parse(JSON.parse(raw));
+    return SenderVerdictSchema.parse(JSON.parse(raw));
   } catch (e) {
     console.error("[receipt-llm] parse/schema:", e);
     return null;
   }
-
-  if (!parsed.isPaidSubscriptionReceipt || !parsed.nextBillingDate) {
-    return null;
-  }
-
-  const merchant = (parsed.merchantName ?? "Subscription").trim().slice(0, 120);
-  const name = merchant || "Subscription";
-  const normalizedName = normalizeServiceName(name);
-  let amount: number | null = parsed.amount ?? null;
-  if (amount != null && (!Number.isFinite(amount) || amount <= 0)) {
-    amount = null;
-  }
-  const currency = parsed.currency?.trim().toUpperCase() ?? null;
-  const cur = currency && currency.length === 3 ? currency : null;
-  const cadence = parsed.billingCadence ?? "unknown";
-  const cancelUrl = parsed.manageUrl && parsed.manageUrl.startsWith("http") ? parsed.manageUrl : null;
-
-  return {
-    name,
-    normalizedName,
-    nextBillingDate: parsed.nextBillingDate,
-    cancelUrl,
-    provider: merchant,
-    amount,
-    currency: cur,
-    billingCadence: cadence,
-  };
 }

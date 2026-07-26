@@ -1,10 +1,14 @@
 import { google, type gmail_v1 } from "googleapis";
 import type { NormalizedEmail } from "@/lib/parsers/parser.interface";
+import { processorAnchorGmailQuery } from "@/lib/parsers/trustedProcessorDomains";
 
+/** Stage 0: widened toward transactional fingerprints, not just keyword hits. */
 export const GMAIL_KEYWORD_QUERY =
-  "newer_than:90d (subscription OR billing OR trial OR renewal)";
+  "newer_than:90d (subject:(subscription OR billing OR trial OR renewal OR receipt OR invoice OR payment) OR from:(noreply OR billing OR receipts))";
 
 export const INITIAL_MESSAGE_CAP = 120;
+/** Always-pull cap for the payment-processor anchor query, on top of the keyword cap. */
+export const PROCESSOR_ANCHOR_CAP = 40;
 export const HISTORY_PAGE_CAP = 50;
 
 export interface GmailCredentials {
@@ -152,24 +156,37 @@ export async function getCurrentHistoryId(gmail: gmail_v1.Gmail): Promise<string
   return prof.data.historyId ?? null;
 }
 
-export async function listInitialMessageIds(gmail: gmail_v1.Gmail): Promise<string[]> {
+async function listMessageIdsForQuery(
+  gmail: gmail_v1.Gmail,
+  q: string,
+  cap: number,
+): Promise<string[]> {
   const ids: string[] = [];
   let pageToken: string | undefined;
   do {
     const res = await gmail.users.messages.list({
       userId: "me",
-      q: GMAIL_KEYWORD_QUERY,
+      q,
       maxResults: 50,
       pageToken,
     });
     const messages = res.data.messages ?? [];
     for (const m of messages) {
       if (m.id) ids.push(m.id);
-      if (ids.length >= INITIAL_MESSAGE_CAP) return ids;
+      if (ids.length >= cap) return ids;
     }
     pageToken = res.data.nextPageToken ?? undefined;
-  } while (pageToken && ids.length < INITIAL_MESSAGE_CAP);
+  } while (pageToken && ids.length < cap);
   return ids;
+}
+
+/** Keyword retrieval unioned with an always-pull of known payment-processor senders (Stage 0). */
+export async function listInitialMessageIds(gmail: gmail_v1.Gmail): Promise<string[]> {
+  const [keywordIds, processorIds] = await Promise.all([
+    listMessageIdsForQuery(gmail, GMAIL_KEYWORD_QUERY, INITIAL_MESSAGE_CAP),
+    listMessageIdsForQuery(gmail, processorAnchorGmailQuery(), PROCESSOR_ANCHOR_CAP),
+  ]);
+  return Array.from(new Set([...keywordIds, ...processorIds]));
 }
 
 export async function listHistoryMessageIds(

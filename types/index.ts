@@ -1,6 +1,6 @@
 import type { User } from "@supabase/supabase-js";
 
-export type SubscriptionStatus = "active" | "ignored";
+export type SubscriptionStatus = "active" | "ignored" | "review";
 
 export type NotificationStatus = "pending" | "sent" | "failed";
 
@@ -18,6 +18,64 @@ export type BillingCadence =
   | "quarterly"
   | "yearly"
   | "custom";
+
+export type MerchantCategory =
+  | "streaming_video"
+  | "music_audio"
+  | "pay_tv"
+  | "telecom_isp"
+  | "cloud_storage"
+  | "productivity_saas"
+  | "developer_tools"
+  | "ai_tools"
+  | "news_media"
+  | "fitness_health"
+  | "gaming"
+  | "finance_fintech"
+  | "education"
+  | "dating"
+  | "vpn_security"
+  | "ecommerce_membership"
+  | "other";
+
+/** Tri-state per merchant_domains row: 'not_subscription' is the negative cache. */
+export type MerchantDomainClassification = "subscription" | "not_subscription";
+
+export type MerchantDomainSource = "seed" | "llm_confirmed" | "user_confirmed";
+
+export interface MerchantKnownPlanPrice {
+  label: string;
+  amount: number;
+  currency: string;
+  cadence: BillingCadence;
+}
+
+export interface MerchantRow {
+  id: string;
+  slug: string;
+  canonical_name: string;
+  category: MerchantCategory;
+  is_subscription_service: boolean;
+  typical_cadence: BillingCadence;
+  cancel_url: string | null;
+  logo_url: string | null;
+  known_plan_prices: MerchantKnownPlanPrice[];
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MerchantDomainRow {
+  id: string;
+  domain: string;
+  merchant_id: string | null;
+  classification: MerchantDomainClassification;
+  confidence: number;
+  source: MerchantDomainSource;
+  confirmed_count: number;
+  created_at: string;
+  updated_at: string;
+}
 
 export interface ProfileRow {
   id: string;
@@ -78,6 +136,8 @@ export interface SubscriptionRow {
   normalized_name: string;
   /** Merchant / service label from receipt parsing (e.g. Netflix), not the email provider. */
   provider: string | null;
+  /** Catalog merchant this row was matched to; null for manual/unmatched entries. */
+  merchant_id: string | null;
   email_account_id: string | null;
   next_billing_date: string;
   cancel_url: string | null;
@@ -88,6 +148,8 @@ export interface SubscriptionRow {
   amount: number | null;
   currency: string | null;
   billing_cadence: BillingCadence;
+  /** Detection-time confidence 0-1; null for manual entries. */
+  confidence_score: number | null;
   reminder_offsets: number[] | null;
   created_at: string;
   updated_at: string;

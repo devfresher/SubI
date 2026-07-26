@@ -24,7 +24,3 @@ export interface SubscriptionDraft {
   currency: string | null;
   billingCadence: BillingCadence;
 }
-
-export interface SubscriptionParser {
-  parse(message: NormalizedEmail): SubscriptionDraft | null;
-}

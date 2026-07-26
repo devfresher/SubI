@@ -18,7 +18,7 @@ function attachMailboxes(
   }));
 }
 
-export type SubscriptionListScope = "active" | "ignored" | "all";
+export type SubscriptionListScope = "active" | "ignored" | "review" | "all";
 
 export async function listSubscriptionsForUser(
   supabase: SupabaseClient,
@@ -34,6 +34,13 @@ export async function listSubscriptionsForUser(
     q = q.eq("status", "active");
   } else if (scope === "ignored") {
     q = q.eq("status", "ignored");
+  } else if (scope === "review") {
+    q = q.eq("status", "review");
+  } else if (scope === "all") {
+    // "all" feeds the main Subscriptions Hub list today — 'review' rows are Stage 4
+    // low-confidence finds that must never surface there until the Review-inbox UI
+    // (Phase 2) exists to gate them. Use scope "review" explicitly for those.
+    q = q.in("status", ["active", "ignored"]);
   }
   const { data, error } = await q;
   if (error) throw error;
@@ -95,14 +102,44 @@ export async function findActiveByNormalizedName(
   return data as SubscriptionRow | null;
 }
 
+export interface InsertSubscriptionFromDraftInput {
+  draft: SubscriptionDraft;
+  sourceMessageId: string;
+  emailAccountId: string;
+  /** Catalog merchant matched at detection time; null for template/unmatched draws. */
+  merchantId: string | null;
+  status: SubscriptionRow["status"];
+  confidenceScore: number | null;
+}
+
+/** Exact catalog-merchant match is the primary dedupe key (section 8); normalized-name is the fallback for unmatched merchants. */
+async function findDedupeMatch(
+  supabase: SupabaseClient,
+  userId: string,
+  merchantId: string | null,
+  normalizedName: string,
+): Promise<SubscriptionRow | null> {
+  if (merchantId) {
+    const { data, error } = await supabase
+      .from("subscriptions")
+      .select("*")
+      .eq("user_id", userId)
+      .eq("merchant_id", merchantId)
+      .in("status", ["active", "review"])
+      .maybeSingle();
+    if (error) throw error;
+    if (data) return data as SubscriptionRow;
+  }
+  return findActiveByNormalizedName(supabase, userId, normalizedName);
+}
+
 export async function insertSubscriptionFromDraft(
   supabase: SupabaseClient,
   userId: string,
-  draft: SubscriptionDraft,
-  sourceMessageId: string,
-  emailAccountId: string,
+  input: InsertSubscriptionFromDraftInput,
 ): Promise<SubscriptionRow | null> {
-  const existing = await findActiveByNormalizedName(supabase, userId, draft.normalizedName);
+  const { draft, sourceMessageId, emailAccountId, merchantId, status, confidenceScore } = input;
+  const existing = await findDedupeMatch(supabase, userId, merchantId, draft.normalizedName);
   if (existing) {
     return null;
   }
@@ -113,13 +150,15 @@ export async function insertSubscriptionFromDraft(
       name: draft.name,
       normalized_name: draft.normalizedName,
       provider: draft.provider,
+      merchant_id: merchantId,
       email_account_id: emailAccountId,
       next_billing_date: draft.nextBillingDate,
       cancel_url: draft.cancelUrl,
       amount: draft.amount ?? null,
       currency: draft.currency ?? null,
       billing_cadence: draft.billingCadence ?? "unknown",
-      status: "active",
+      confidence_score: confidenceScore,
+      status,
       source: "gmail",
       source_message_id: sourceMessageId,
     })

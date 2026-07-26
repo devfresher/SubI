@@ -1,5 +1,6 @@
 import { decryptToken, encryptToken } from "@/lib/crypto/tokenEncryption";
-import { runInboxPipeline } from "@/lib/parsers/pipeline/runInboxPipeline";
+import { groupBySenderDomain } from "@/lib/parsers/pipeline/groupBySender";
+import { runSenderPipeline } from "@/lib/parsers/pipeline/runInboxPipeline";
 import {
   createGmailOAuth2,
   fetchFullMessage,
@@ -9,6 +10,8 @@ import {
   listInitialMessageIds,
   refreshAccessTokenIfNeeded,
 } from "@/lib/gmail/gmail.client";
+import { createServiceRoleClient } from "@/lib/supabase/service-role";
+import type { NormalizedEmail } from "@/lib/parsers/parser.interface";
 import * as emailAccountRepo from "@/repositories/email_account.repository";
 import * as subscriptionRepo from "@/repositories/subscription.repository";
 import * as userRepo from "@/repositories/user.repository";
@@ -91,22 +94,33 @@ export async function syncGmailMailbox(
     }
 
     const uniqueIds = Array.from(new Set(idsToFetch));
+    const normalizedMessages: NormalizedEmail[] = [];
     for (const id of uniqueIds) {
       const normalized = await fetchFullMessage(gmail, id);
-      if (!normalized) {
-        continue;
-      }
-      const result = await runInboxPipeline(normalized, { userId, userPlan });
+      if (normalized) normalizedMessages.push(normalized);
+    }
+
+    const senderGroups = groupBySenderDomain(normalizedMessages);
+    const merchantsClient = createServiceRoleClient();
+
+    for (const group of senderGroups) {
+      const result = await runSenderPipeline(group, {
+        userId,
+        userPlan,
+        supabase,
+        merchantsClient,
+      });
       if (!result.ok) {
         continue;
       }
-      const inserted = await subscriptionRepo.insertSubscriptionFromDraft(
-        supabase,
-        userId,
-        result.draft,
-        id,
-        account.id,
-      );
+      const inserted = await subscriptionRepo.insertSubscriptionFromDraft(supabase, userId, {
+        draft: result.draft,
+        sourceMessageId: result.sourceMessageId,
+        emailAccountId: account.id,
+        merchantId: result.merchantId,
+        status: result.status,
+        confidenceScore: result.confidenceScore,
+      });
       if (inserted) processed += 1;
     }
 
